@@ -1,13 +1,10 @@
 package org.checkita.dqf.core.checks.expression
 
-import org.apache.hadoop.fs.FileSystem
-import org.apache.spark.sql.SparkSession
-import org.checkita.dqf.appsettings.AppSettings
 import org.checkita.dqf.core.CalculatorStatus
 import org.checkita.dqf.core.Results.{CheckCalculatorResult, MetricCalculatorResult, ResultType}
 import org.checkita.dqf.core.checks.{CheckCalculator, CheckName}
 import org.checkita.dqf.core.metrics.BasicMetricProcessor.MetricResults
-import org.checkita.dqf.storage.Managers.DqStorageManager
+import org.checkita.dqf.storage.MetricHistory
 import org.checkita.dqf.utils.FormulaParser
 import org.checkita.dqf.utils.ResultUtils._
 import org.checkita.dqf.utils.Templating.{getTokens, renderTemplate}
@@ -84,11 +81,7 @@ case class ExpressionCheckCalculator(checkId: String, formula: String) extends C
    */
   override protected def tryToRun(baseMetricResults: Seq[MetricCalculatorResult], 
                                   compareMetricResults: Option[Seq[MetricCalculatorResult]])
-                                 (implicit jobId: String, 
-                                  manager: Option[DqStorageManager], 
-                                  settings: AppSettings, 
-                                  spark: SparkSession, 
-                                  fs: FileSystem): CheckCalculatorResult = throw new UnsupportedOperationException(
+                                 (implicit history: MetricHistory): CheckCalculatorResult = throw new UnsupportedOperationException(
     s"Unsupported method call during evaluation of expression check '$checkId'."
   )
 
@@ -145,20 +138,12 @@ case class ExpressionCheckCalculator(checkId: String, formula: String) extends C
    *    check result with Error status and corresponding error message is returned.
    *  - Metric results are not found for metric ID defined in the check:
    *    check cannot be run at all and check result with Error status and corresponding message is returned.
-   * @param jobId Current Job ID
    * @param metricResults All computed metrics
-   * @param manager Implicit storage manager used to load historical results
-   * @param settings Implicit application settings 
-   * @param spark Implicit spark session object
-   * @param fs Implicit hadoop filesystem object
+   * @param history Implicit metric history of the current job
    * @return Check result
    */
   override def run(metricResults: MetricResults)
-                  (implicit jobId: String,
-                   manager: Option[DqStorageManager],
-                   settings: AppSettings,
-                   spark: SparkSession,
-                   fs: FileSystem): CheckCalculatorResult =
+                  (implicit history: MetricHistory): CheckCalculatorResult =
     collectResultMap(metricResults) match {
       case Left(errs) => resultOnError(errs)
       case Right(results) => 

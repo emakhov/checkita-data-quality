@@ -6,6 +6,7 @@ import org.checkita.dqf.Common._
 import org.checkita.dqf.config.Enums.TrendCheckRule
 import org.checkita.dqf.core.CalculatorStatus
 import org.checkita.dqf.core.checks.CommonChecksVals._
+import org.checkita.dqf.storage.MetricHistory
 
 class AverageBoundLowerCheckCalculatorSpec extends AnyWordSpec with Matchers {
 
@@ -55,10 +56,10 @@ class AverageBoundLowerCheckCalculatorSpec extends AnyWordSpec with Matchers {
         AverageBoundLowerCheckCalculator("avg_bound_lower_check", t._1, t._2, t._3, t._4, t._5)
           .run(metricResults).status shouldEqual t._6
       )
-      // error if storage menger is not provided:
+      // error if there is no DQ Storage to load metric history from:
       AverageBoundLowerCheckCalculator(
         "avg_bound_full_check", "99th_quantile", 0.068, TrendCheckRule.Datetime, "7d", Some("3d")
-      ).run(metricResults)(jobId, None, settings, spark, fs).status shouldEqual CalculatorStatus.Error
+      ).run(metricResults)(MetricHistory.unavailable).status shouldEqual CalculatorStatus.Error
     }
   }
 }

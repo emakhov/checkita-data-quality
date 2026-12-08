@@ -2,11 +2,12 @@ package org.checkita.dqf.config.validation
 
 import com.typesafe.config._
 import pureconfig.error.{ConfigReaderFailure, ConvertFailure, UserValidationFailed}
+import org.checkita.dqf.config.Enums.TrendCheckRule
+import org.checkita.dqf.storage.HistoryWindow
 import org.checkita.dqf.utils.FormulaParser
 import org.checkita.dqf.utils.Templating.{getTokens, renderTemplate}
 
 import scala.annotation.tailrec
-import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters._
 import scala.util.{Random, Try}
 
@@ -573,12 +574,8 @@ object PostValidation {
         val rule = tm.toConfig.getString("rule")
         val wSize = tm.toConfig.getString("windowSize")
         val wOffset = Try(tm.toConfig.getString("windowOffset")).toOption
-        val isValid =
-          if (rule.toLowerCase == "record") Seq(wSize, wOffset.getOrElse("0")).forall { w =>
-            Try(w.toInt).map(i => assert(i >= 0)).isSuccess
-          } else Seq(wSize, wOffset.getOrElse("0s")).forall { w =>
-            Try(Duration(w)).map(d => assert(d >= Duration("0s"))).isSuccess
-          }
+        val windowRule = if (rule.toLowerCase == "record") TrendCheckRule.Record else TrendCheckRule.Datetime
+        val isValid = HistoryWindow.parse(windowRule, wSize, wOffset).isRight
         if (isValid) Seq.empty else Seq(ConvertFailure(
           UserValidationFailed(
             "Trend metric requires that windowSize and windowOffset parameters " + {

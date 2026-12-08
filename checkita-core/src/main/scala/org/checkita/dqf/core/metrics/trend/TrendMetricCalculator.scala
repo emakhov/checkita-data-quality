@@ -5,8 +5,7 @@ import org.checkita.dqf.core.CalculatorStatus
 import org.checkita.dqf.core.Results.{MetricCalculatorResult, ResultType}
 import org.checkita.dqf.core.metrics.ErrorCollection.{ErrorRow, MetricErrors}
 import org.checkita.dqf.core.metrics.TrendMetric
-import org.checkita.dqf.storage.Managers.DqStorageManager
-import org.checkita.dqf.storage.Models._
+import org.checkita.dqf.storage.{MetricHistory, MetricKind, MetricRecord}
 
 import java.sql.Timestamp
 import scala.util.{Failure, Success, Try}
@@ -41,33 +40,13 @@ object TrendMetricCalculator {
   
   def loadHistoricalResults(tm: TrendMetric,
                             lookupMetResultType: ResultType)
-                           (implicit jobId: String,
-                            manager: Option[DqStorageManager],
-                            settings: AppSettings): Seq[(Timestamp, Double)] = {
-    require(
-      manager.nonEmpty,
-      s"In order to perform trend metric calculation it is required to have a valid connection to results storage."
-    )
-    
-    val mgr = manager.get
-    import mgr.tables.TableImplicits._
-    
-    val historyResults = lookupMetResultType match {
-      case ResultType.RegularMetric => mgr.loadMetricResults[ResultMetricRegular](
-        jobId, Seq(tm.lookupMetricId), tm.rule, settings.referenceDateTime, tm.wSize, tm.wOffset
-      )
-      case ResultType.ComposedMetric => mgr.loadMetricResults[ResultMetricComposed](
-        jobId, Seq(tm.lookupMetricId), tm.rule, settings.referenceDateTime, tm.wSize, tm.wOffset
-      )
-      case other => throw new IllegalArgumentException(
-        s"Trend metric requires that either regular or composed metric results to be provided." +
-          s" Got following results instead: '${other.entryName}'."
-      )
-    }
-    
-    val resultVals = historyResults
-      .filterNot(_.result.isNaN)
-      .map(r => (r.referenceDate, r.result))
+                           (implicit history: MetricHistory): Seq[(Timestamp, Double)] = {
+    val lookupMetricKind = MetricKind.of(lookupMetResultType).getOrElse(throw new IllegalArgumentException(
+      s"Trend metric requires that either regular or composed metric results to be provided." +
+        s" Got following results instead: '${lookupMetResultType.entryName}'."
+    ))
+
+    val resultVals = MetricRecord.usableResults(history.load(tm.lookupMetricId, lookupMetricKind, tm.window))
     
     if (resultVals.isEmpty) throw new IllegalArgumentException(
       s"Unable to perform calculation of trend metric '${tm.metricId}' due to historical results were not found " +
@@ -91,15 +70,13 @@ object TrendMetricCalculator {
    *                            Required to fetch results from appropriate table in DQ storage.
    * @param lookupMetSourceIds  List of source IDs for lookup metric. 
    *                            Trend metric inherits list of source IDs from lookup metric.
-   * @param jobId               Current Job ID
-   * @param manager             Implicit storage manager used to load historical results
+   * @param history             Implicit metric history of the current job
    * @param settings            Implicit application settings
    * @return Trend metric result
    */
   def run(tm: TrendMetric,
           lookupMetResultType: ResultType,
-          lookupMetSourceIds: Seq[String])(implicit jobId: String,
-                                           manager: Option[DqStorageManager],
+          lookupMetSourceIds: Seq[String])(implicit history: MetricHistory,
                                            settings: AppSettings): MetricCalculatorResult = Try {
     val historicalResults = loadHistoricalResults(tm, lookupMetResultType)
     tm.model.infer(historicalResults, settings.referenceDateTime.getUtcTS)

@@ -2,9 +2,10 @@ package org.checkita.dqf.core.checks
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
-import org.checkita.dqf.Common.spark
+import org.checkita.dqf.Common.{settings, spark}
 import org.checkita.dqf.core.Results.{MetricCalculatorResult, ResultType}
 import org.checkita.dqf.core.Source
+import org.checkita.dqf.storage.{EarthquakesMetricHistory, MetricHistory}
 
 object CommonChecksVals {
   
@@ -31,6 +32,11 @@ object CommonChecksVals {
   val flatSrc: Source = Source("flat", spark.createDataFrame(spark.sparkContext.emptyRDD[Row], flatSchema))
   val nestedSrc: Source = Source("nested", spark.createDataFrame(spark.sparkContext.emptyRDD[Row], nestedSchema))
   
+  /** Metric history used by trend checks: seen from the reference date of the test application settings. */
+  implicit val history: MetricHistory = EarthquakesMetricHistory.storage.history(
+    EarthquakesMetricHistory.jobId, settings.referenceDateTime
+  )
+
   val metricResults = Map(
     "metric1" -> Seq(MetricCalculatorResult(
       "metric1", "ROW_COUNT", 314, None, Seq("source1"), Seq.empty, Seq.empty, None, ResultType.RegularMetric

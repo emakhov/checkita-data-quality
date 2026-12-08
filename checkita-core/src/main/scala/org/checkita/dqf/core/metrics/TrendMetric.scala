@@ -1,9 +1,7 @@
 package org.checkita.dqf.core.metrics
 
-import org.checkita.dqf.config.Enums.TrendCheckRule
 import org.checkita.dqf.core.metrics.trend.TrendMetricModel
-
-import java.sql.Timestamp
+import org.checkita.dqf.storage.HistoryWindow
 
 /**
  * Base class for trend metrics.
@@ -12,16 +10,12 @@ import java.sql.Timestamp
  *   - metric name
  *   - lookup metric ID: metric which results will be pulled from DQ storage
  *   - model used to predict metric value based on historical metric results
- *   - rule to build time window: either record or duration
- *   - size of the window to pull historical results
- *   - offset from current date or record (depending on rule)
+ *   - history window to pull historical results of lookup metric
  */
 trait TrendMetric {
   val metricId: String
   val metricName: MetricName
   val lookupMetricId: String
   val model: TrendMetricModel
-  val rule: TrendCheckRule
-  val wSize: String
-  val wOffset: Option[String]
+  def window: HistoryWindow
 }

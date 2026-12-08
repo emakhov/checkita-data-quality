@@ -8,8 +8,6 @@ import org.scalatest.matchers.should.Matchers.convertToAnyShouldWrapper
 import org.checkita.dqf.appsettings.AppSettings
 import org.checkita.dqf.core.serialization.API.{decode, encode}
 import org.checkita.dqf.core.serialization.SerDe
-import org.checkita.dqf.storage.Connections.DqStorageConnection
-import org.checkita.dqf.storage.Managers.DqStorageManager
 import org.checkita.dqf.utils.SparkUtils.{makeFileSystem, makeSparkSession}
 
 import scala.collection.compat._
@@ -39,9 +37,6 @@ object Common {
     case Right(fs) => fs
     case Left(e) => throw new RuntimeException(e.mkString("\n"))
   }
-  implicit val storage: Option[DqStorageManager] = settings.storageConfig.map(config =>
-    DqStorageManager(DqStorageConnection(config))
-  )
 
   def checkSerDe[T](input: T)(implicit serDe: SerDe[T]): Unit = {
     val bytes = encode(input)

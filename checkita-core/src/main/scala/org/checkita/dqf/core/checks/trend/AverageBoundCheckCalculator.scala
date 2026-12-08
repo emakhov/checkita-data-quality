@@ -1,13 +1,9 @@
 package org.checkita.dqf.core.checks.trend
 
-import org.apache.hadoop.fs.FileSystem
-import org.apache.spark.sql.SparkSession
-import org.checkita.dqf.appsettings.AppSettings
 import org.checkita.dqf.core.CalculatorStatus
 import org.checkita.dqf.core.Results.{CheckCalculatorResult, MetricCalculatorResult, ResultType}
 import org.checkita.dqf.core.checks.CheckCalculator
-import org.checkita.dqf.storage.Managers.DqStorageManager
-import org.checkita.dqf.storage.Models._
+import org.checkita.dqf.storage.{MetricHistory, MetricKind, MetricRecord}
 
 /** Base for all `average bound` trend checks */
 abstract class AverageBoundCheckCalculator extends CheckCalculator with WindowParams {
@@ -47,52 +43,31 @@ abstract class AverageBoundCheckCalculator extends CheckCalculator with WindowPa
 
   /**
    * Runs the check for the given metric results.
-   * @param jobId Current Job ID
    * @param baseMetricResults Sequence of base metric result for metric ID referenced by this check
    * @param compareMetricResults Sequence of compare metric result for compareMetric ID referenced by this check
-   * @param manager Implicit storage manager used to load historical results
-   * @param settings Implicit application settings 
-   * @param spark Implicit spark session object
-   * @param fs Implicit hadoop filesystem object
+   * @param history Implicit metric history of the current job
    * @note TopN metric yields multiple results
    * @return Check evaluation result with either Success or Failure status
    */
   protected def tryToRun(baseMetricResults: Seq[MetricCalculatorResult],
                          compareMetricResults: Option[Seq[MetricCalculatorResult]])
-                        (implicit jobId: String,
-                         manager: Option[DqStorageManager],
-                         settings: AppSettings,
-                         spark: SparkSession,
-                         fs: FileSystem): CheckCalculatorResult = {
+                        (implicit history: MetricHistory): CheckCalculatorResult = {
 
     require(
       baseMetricResults.size == 1,
       s"Exactly one base metric result is expected in ${checkName.entryName} check."
     )
 
-    require(manager.nonEmpty,
-      s"In order to perform ${checkName.entryName} check it is required to have a valid connection to results storage."
-    )
-
-    val mgr = manager.get
-    import mgr.tables.TableImplicits._
-    
     val baseMetricCalcRes = baseMetricResults.head
-    
-    val historyResults = baseMetricCalcRes.resultType match {
-      case ResultType.RegularMetric => mgr.loadMetricResults[ResultMetricRegular](
-        jobId, Seq(baseMetricCalcRes.metricId), rule, settings.referenceDateTime, windowSize, windowOffset
-      )
-      case ResultType.ComposedMetric => mgr.loadMetricResults[ResultMetricComposed](
-        jobId, Seq(baseMetricCalcRes.metricId), rule, settings.referenceDateTime, windowSize, windowOffset
-      )
-      case other => throw new IllegalArgumentException(
-        s"Trend check '${checkName.entryName}' requires that either source or composed metric results to be provided." + 
-          s" Got following results instead: '${other.entryName}'."
-      )
-    }
 
-    val resultVals = historyResults.map(_.result).filterNot(_.isNaN)
+    val metricKind = MetricKind.of(baseMetricCalcRes.resultType).getOrElse(throw new IllegalArgumentException(
+      s"Trend check '${checkName.entryName}' requires that either source or composed metric results to be provided." +
+        s" Got following results instead: '${baseMetricCalcRes.resultType.entryName}'."
+    ))
+
+    val resultVals = MetricRecord.usableResults(
+      history.load(baseMetricCalcRes.metricId, metricKind, window)
+    ).map { case (_, result) => result }
     
     if (resultVals.isEmpty) throw new IllegalArgumentException(
       s"There ara no historical results found to perform ${checkName.entryName} check '$checkId'."

@@ -18,7 +18,7 @@ import org.checkita.dqf.core.{CalculatorStatus, Source}
 import org.checkita.dqf.readers.SchemaReaders.SourceSchema
 import org.checkita.dqf.storage.Connections.DqStorageJdbcConnection
 import org.checkita.dqf.storage.Managers.DqStorageManager
-import org.checkita.dqf.storage.MigrationRunner
+import org.checkita.dqf.storage.{MetricHistory, MigrationRunner}
 import org.checkita.dqf.storage.Models._
 import org.checkita.dqf.targets.TargetProcessors._
 import org.checkita.dqf.utils.Logging
@@ -55,7 +55,15 @@ trait DQJob extends Logging {
   implicit val jobId: String
   implicit val spark: SparkSession
   implicit val fs: FileSystem
-  implicit val manager: Option[DqStorageManager] = storageManager
+
+  /**
+   * Gets metric history of this job as it is seen from the reference date of the current run.
+   * @param settings Implicit application settings object
+   * @return Metric history. Nothing can be loaded from it when job runs without DQ Storage.
+   */
+  protected def metricHistory(implicit settings: AppSettings): MetricHistory = storageManager
+    .map(_.history(jobId, settings.referenceDateTime))
+    .getOrElse(MetricHistory.unavailable)
 
   protected val metricStage: String = RunStage.MetricCalculation.entryName
   protected val loadCheckStage: String = RunStage.PerformLoadChecks.entryName
@@ -85,7 +93,7 @@ trait DQJob extends Logging {
    * @return Nothing in case of successful migration or a list of migration errors.
    */
   protected def runStorageMigration(stage: String)
-                                   (implicit settings: AppSettings): Result[String] = manager match {
+                                   (implicit settings: AppSettings): Result[String] = storageManager match {
     case Some(mgr) =>
       if (settings.doMigration) {
         log.info(s"$stage Running storage database migration...")
@@ -201,18 +209,15 @@ trait DQJob extends Logging {
    * Calculates all trend metrics provided with regular and composed metric results.
    *
    * @param stage                Stage indication used for logging.
-   * @param jobId                Implicit current job ID.
-   * @param manager              Implicit storage manager used to load historical results.
    * @param settings             Implicit application settings object.
    * @return Either a map of trend metric results or a list of calculation errors.
    */
   protected def calculateTrendMetrics(stage: String)
-                                     (implicit jobId: String,
-                                      manager: Option[DqStorageManager],
-                                      settings: AppSettings): Result[MetricResults] = storageManager match {
+                                     (implicit settings: AppSettings): Result[MetricResults] = storageManager match {
     case Some(_) =>
       if (trendMetrics.nonEmpty) {
         log.info(s"$stage Calculating trend metrics...")
+        implicit val history: MetricHistory = metricHistory
         trendMetrics.map { tm =>
             Try(getLookupMetricInfo(tm.lookupMetricId)).toResult(
               preMsg = s"Failed to calculate trend metric '${tm.metricId}' due to following error:"
@@ -310,6 +315,7 @@ trait DQJob extends Logging {
           } else allChecks
 
         val checksToRun = filterOutTrendChecks.andThen(filterOutMissingMetricRefs)(checks)
+        implicit val history: MetricHistory = metricHistory
 
         checksToRun.map { chk =>
           log.info(s"$stage Running check '${chk.id.value}'...")

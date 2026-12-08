@@ -3,10 +3,11 @@ package org.checkita.dqf.storage
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql._
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, lit, row_number}
+import org.apache.spark.sql.functions.{col, dense_rank, lit, row_number}
 import org.apache.spark.sql.types.{StructField, StructType}
-import org.checkita.dqf.config.Enums.{DQStorageType, TrendCheckRule}
+import org.checkita.dqf.config.Enums.DQStorageType
 import org.checkita.dqf.storage.Connections._
+import org.checkita.dqf.storage.HistoryWindow.{LastDuration, LastRecords}
 import org.checkita.dqf.storage.Models._
 import org.checkita.dqf.utils.Common.camelToSnakeCase
 import org.checkita.dqf.utils.EnrichedDT
@@ -21,35 +22,66 @@ import scala.util.Try
 
 object Managers {
   
-  sealed abstract class DqStorageManager {
+  sealed abstract class DqStorageManager extends DqStorage {
     protected val ds: DqStorageConnection
     val tables: Tables
     def saveErrors: Boolean = ds.config.saveErrorsToStorage
 
-    protected def getTimeWindow(startDT: EnrichedDT,
-                                windowSize: String,
-                                windowOffset: Option[String]): (Timestamp, Timestamp) = {
-      val window = Duration(windowSize)
-      val offset = windowOffset.map(Duration(_)).getOrElse(Duration.Zero)
-      val untilDT = startDT.getUtcTsWithOffset(offset)
-      val fromDT = startDT.getUtcTsWithOffset(window + offset)
+    /**
+     * Gets boundaries of the history window defined by duration.
+     *
+     * @param referenceDate Reference date of the current run.
+     * @param window        History window.
+     * @return Timestamps to load records from (inclusive) and until (exclusive).
+     */
+    protected def getTimeWindow(referenceDate: EnrichedDT, window: LastDuration): (Timestamp, Timestamp) = {
+      val untilDT = referenceDate.getUtcTsWithOffset(window.offset)
+      val fromDT = referenceDate.getUtcTsWithOffset(window.size + window.offset)
       (fromDT, untilDT)
     }
 
-    protected def filterByOffset[R <: MetricResult](records: Seq[R], offset: Int): Seq[R] =
-      records.sortBy(r => (-r.referenceDate.getTime, r.metricName))
-        .zipWithIndex.filter(t => t._2 >= offset).map(_._1)
+    /**
+     * Groups stored metric results into records: one record per reference date, the latest one goes first.
+     */
+    private def toRecords(results: Seq[MetricResult]): Seq[MetricRecord] =
+      results.groupBy(_.referenceDate).toSeq
+        .sortBy { case (referenceDate, _) => -referenceDate.getTime }
+        .map { case (referenceDate, values) => MetricRecord(
+          referenceDate,
+          values.sortBy(_.metricName).map(v => MetricValue(v.metricName, v.result, v.additionalResult))
+        )}
 
     def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String
 
-    def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
-                                                       metricIds: Seq[String],
-                                                       rule: TrendCheckRule,
-                                                       startDT: EnrichedDT,
-                                                       windowSize: String,
-                                                       windowOffset: Option[String])
-                                                      (implicit ops: tables.DQTableOps[R]): Seq[R]
-    
+    /**
+     * Loads stored results of a metric that fall into history window.
+     *
+     * @param jobId         Job ID.
+     * @param metricId      Metric ID.
+     * @param referenceDate Reference date of the current run.
+     * @param window        History window.
+     * @param ops           Implicit table extension methods used to find the table that matches the result type.
+     * @tparam R Type of metric results to load.
+     * @return Stored metric results. All results of a reference date are loaded if that date is within the window.
+     */
+    protected def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
+                                                                 metricId: String,
+                                                                 referenceDate: EnrichedDT,
+                                                                 window: HistoryWindow)
+                                                                (implicit ops: tables.DQTableOps[R]): Seq[R]
+
+    def history(jobId: String, referenceDate: EnrichedDT): MetricHistory = new MetricHistory {
+      import tables.TableImplicits._
+
+      def load(metricId: String, kind: MetricKind, window: HistoryWindow): Seq[MetricRecord] = {
+        val results: Seq[MetricResult] = kind match {
+          case MetricKind.Regular => loadMetricResults[ResultMetricRegular](jobId, metricId, referenceDate, window)
+          case MetricKind.Composed => loadMetricResults[ResultMetricComposed](jobId, metricId, referenceDate, window)
+        }
+        toRecords(results)
+      }
+    }
+
     def getConnection: DqStorageConnection
     def close(): Unit
   }
@@ -97,40 +129,32 @@ object Managers {
         .select(schema.map(c => col(c.name)) : _*)
     }
 
-    def loadMetricData[R <: MetricResult : TypeTag](currentData: DataFrame,
-                                                    schema: StructType,
-                                                    encoder: Encoder[R],
-                                                    jobId: String,
-                                                    metricIds: Seq[String],
-                                                    rule: TrendCheckRule,
-                                                    startDT: EnrichedDT,
-                                                    windowSize: String,
-                                                    windowOffset: Option[String],
-                                                   ): Seq[R] = {
-      val preDF = currentData.filter(col("job_id") === jobId)
-        .filter(col("metric_id").isin(metricIds: _*))
+    protected def loadMetricData[R <: MetricResult : TypeTag](currentData: DataFrame,
+                                                              encoder: Encoder[R],
+                                                              jobId: String,
+                                                              metricId: String,
+                                                              referenceDate: EnrichedDT,
+                                                              window: HistoryWindow): Seq[R] = {
+      val metricData = currentData.filter(col("job_id") === jobId).filter(col("metric_id") === metricId)
 
-      rule match {
-        case TrendCheckRule.Record =>
-          val numRows = windowSize.toInt
-          val offset = windowOffset.map(_.toInt).getOrElse(0)
+      val windowData = window match {
+        case LastRecords(count, offset) =>
+          // a record is one reference date: all results of the same reference date share the rank.
+          val w = Window.partitionBy(col("job_id"), col("metric_id")).orderBy(col("reference_date").desc)
 
-          val w = Window.partitionBy(col("job_id"), col("metric_id"))
-            .orderBy(col("reference_date").desc, col("metric_name"))
+          metricData.filter(col("reference_date") < referenceDate.getUtcTS)
+            .withColumn("record_number", dense_rank().over(w))
+            .filter(col("record_number") <= count + offset && col("record_number") > offset)
 
-          preDF.filter(col("reference_date") < startDT.getUtcTS)
-            .withColumn("row_number", row_number().over(w))
-            .filter(col("row_number") <= numRows + offset && col("row_number") > offset)
-            .select(schema.map(c => col(c.name)) : _*)
-            .as[R](encoder).collect().toSeq
-
-        case TrendCheckRule.Datetime =>
-          val (fromDT, untilDT) = getTimeWindow(startDT, windowSize, windowOffset)
-          preDF.filter(col("reference_date") >= fromDT)
-            .filter(col("reference_date") < untilDT)
-            .select(schema.map(c => col(c.name)) : _*)
-            .as[R](encoder).collect().toSeq
+        case duration: LastDuration =>
+          val (fromDT, untilDT) = getTimeWindow(referenceDate, duration)
+          metricData.filter(col("reference_date") >= fromDT).filter(col("reference_date") < untilDT)
       }
+
+      // stored columns are named in snake case while results are read by their field names:
+      val resultColumns = encoder.schema.map(c => col(camelToSnakeCase(c.name)).as(c.name))
+
+      windowData.select(resultColumns : _*).as[R](encoder).collect().toSeq
     }
   }
   
@@ -218,37 +242,31 @@ object Managers {
       s"Successfully upsert $numRows rows into table '$table'."
     }
 
-    def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
-                                                       metricIds: Seq[String],
-                                                       rule: TrendCheckRule,
-                                                       startDT: EnrichedDT,
-                                                       windowSize: String,
-                                                       windowOffset: Option[String])
-                                                      (implicit ops: tables.DQTableOps[R]): Seq[R] = {
+    protected def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
+                                                                 metricId: String,
+                                                                 referenceDate: EnrichedDT,
+                                                                 window: HistoryWindow)
+                                                                (implicit ops: tables.DQTableOps[R]): Seq[R] = {
       val table = ops.getTableQuery(ds.getSchema).asInstanceOf[TableQuery[tables.MetricResultTable[R]]]
-      rule match {
-        case TrendCheckRule.Record =>
-          val numRows = windowSize.toInt
-          val offset = windowOffset.map(_.toInt).getOrElse(0)
+      val metricResults = table.filter(t => t.jobId === jobId && t.metricId === metricId)
 
-          val query = DBIO.sequence(
-            metricIds.map{ mId =>
-              table.filter(t => t.jobId === jobId && t.metricId === mId && t.referenceDate < startDT.getUtcTS)
-                .sortBy(_.referenceDate.desc).take(numRows + offset).result
-            }
-          )
-          Await.result(db.run(query).map(s => s.flatMap(ss => filterByOffset(ss, offset))), Duration.Inf)
-        case TrendCheckRule.Datetime =>
-          val (fromDT, untilDT) = getTimeWindow(startDT, windowSize, windowOffset)
-          val query = table.filter( t =>
-            t.jobId === jobId &&
-              metricIds.map(mId => t.metricId === mId).reduceLeftOption(_ || _).getOrElse(true: Rep[Boolean]) &&
-              t.referenceDate >= fromDT &&
-              t.referenceDate < untilDT
-          ).result
+      val results = window match {
+        case LastRecords(count, offset) =>
+          // a record is one reference date: first find the dates, then load all results for them.
+          val lastDates = metricResults.filter(_.referenceDate < referenceDate.getUtcTS)
+            .map(_.referenceDate).distinct.sortBy(_.desc).take(count + offset).result
 
-          Await.result(db.run(query), Duration.Inf)
+          db.run(lastDates).map(_.drop(offset)).flatMap { dates =>
+            if (dates.isEmpty) Future.successful(Seq.empty[R])
+            else db.run(metricResults.filter(t => t.referenceDate >= dates.last && t.referenceDate <= dates.head).result)
+          }
+
+        case duration: LastDuration =>
+          val (fromDT, untilDT) = getTimeWindow(referenceDate, duration)
+          db.run(metricResults.filter(t => t.referenceDate >= fromDT && t.referenceDate < untilDT).result)
       }
+
+      Await.result(results, Duration.Inf)
     }
     
     def close(): Unit = db.close()
@@ -288,19 +306,17 @@ object Managers {
       }
     }
 
-    def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
-                                                       metricIds: Seq[String],
-                                                       rule: TrendCheckRule,
-                                                       startDT: EnrichedDT,
-                                                       windowSize: String,
-                                                       windowOffset: Option[String])
-                                                      (implicit ops: tables.DQTableOps[R]): Seq[R] = {
+    protected def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
+                                                                 metricId: String,
+                                                                 referenceDate: EnrichedDT,
+                                                                 window: HistoryWindow)
+                                                                (implicit ops: tables.DQTableOps[R]): Seq[R] = {
 
-      val (targetTable, encoder, schema) = getBasicVars[R](ops)
+      val (targetTable, encoder, _) = getBasicVars[R](ops)
       val currentData = Try(spark.read.table(targetTable)).toOption
 
       currentData.map { df =>
-        loadMetricData[R](df, schema, encoder, jobId, metricIds, rule, startDT, windowSize, windowOffset)
+        loadMetricData[R](df, encoder, jobId, metricId, referenceDate, window)
       }.getOrElse(Seq.empty[R])
     }
     
@@ -342,19 +358,17 @@ object Managers {
       }
     }
 
-    def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
-                                                       metricIds: Seq[String],
-                                                       rule: TrendCheckRule,
-                                                       startDT: EnrichedDT,
-                                                       windowSize: String,
-                                                       windowOffset: Option[String])
-                                                      (implicit ops: tables.DQTableOps[R]): Seq[R] = {
+    protected def loadMetricResults[R <: MetricResult : TypeTag](jobId: String,
+                                                                 metricId: String,
+                                                                 referenceDate: EnrichedDT,
+                                                                 window: HistoryWindow)
+                                                                (implicit ops: tables.DQTableOps[R]): Seq[R] = {
 
-      val (resultsDir, _, encoder, schema) = getBasicVars[R](ops)
+      val (resultsDir, _, encoder, _) = getBasicVars[R](ops)
       val currentData = Try(spark.read.parquet(resultsDir)).toOption
 
       currentData.map { df =>
-        loadMetricData[R](df, schema, encoder, jobId, metricIds, rule, startDT, windowSize, windowOffset)
+        loadMetricData[R](df, encoder, jobId, metricId, referenceDate, window)
       }.getOrElse(Seq.empty[R])
     }
     
