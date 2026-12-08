@@ -1,15 +1,19 @@
 package org.checkita.dqf.storage
 
 import org.checkita.dqf.storage.HistoryWindow.{LastDuration, LastRecords}
+import org.checkita.dqf.storage.Models.{MetricResult, ResultMetricError, ResultSet}
 import org.checkita.dqf.utils.EnrichedDT
 
 import java.sql.Timestamp
+import scala.util.{Success, Try}
 
 /**
  * DQ Storage that keeps results in memory.
  * Serves as a storage for tests that need metric history but neither Spark nor a database.
+ *
+ * @param saveErrors Whether metric errors are saved.
  */
-class InMemoryDqStorage extends DqStorage {
+class InMemoryDqStorage(saveErrors: Boolean = false) extends DqStorage {
 
   private case class Key(jobId: String, kind: MetricKind, metricId: String, referenceDate: Timestamp, metricName: String)
 
@@ -33,6 +37,27 @@ class InMemoryDqStorage extends DqStorage {
     results = results ++ values.map(v => Key(jobId, kind, metricId, referenceDate, v.metricName) -> v)
     this
   }
+
+  private def putAll(kind: MetricKind, metricResults: Seq[MetricResult]): String = {
+    metricResults.foreach(r => put(
+      r.jobId, kind, r.metricId, r.referenceDate, MetricValue(r.metricName, r.result, r.additionalResult)
+    ))
+    s"Kept ${metricResults.size} results in memory."
+  }
+
+  def save(results: ResultSet,
+           prepareErrors: Seq[ResultMetricError] => Seq[ResultMetricError]): Seq[SaveOutcome] = Seq(
+    SaveOutcome("regular metrics", Try(putAll(MetricKind.Regular, results.regularMetrics))),
+    SaveOutcome("composed metrics", Try(putAll(MetricKind.Composed, results.composedMetrics))),
+    SaveOutcome("trend metrics", Success("Trend metric results are not kept in memory.")),
+    SaveOutcome("load checks", Success("Load check results are not kept in memory.")),
+    SaveOutcome("checks", Success("Check results are not kept in memory.")),
+    SaveOutcome("job state", Success("Job state is not kept in memory.")),
+    SaveOutcome("metric errors",
+      if (saveErrors) Try(s"Prepared ${prepareErrors(results.metricErrors).size} metric errors.")
+      else Success("Metric errors are not saved.")
+    )
+  )
 
   def history(jobId: String, referenceDate: EnrichedDT): MetricHistory = new MetricHistory {
     def load(metricId: String, kind: MetricKind, window: HistoryWindow): Seq[MetricRecord] = {

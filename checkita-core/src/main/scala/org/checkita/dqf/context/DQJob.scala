@@ -26,7 +26,6 @@ import org.checkita.dqf.utils.ResultUtils._
 import org.checkita.dqf.utils.Templating.getTokens
 
 import scala.annotation.tailrec
-import scala.reflect.runtime.universe.TypeTag
 import scala.util.Try
 
 /**
@@ -520,36 +519,25 @@ trait DQJob extends Logging {
     resultSet.flatMap { results =>
       storageManager match {
         case Some(mgr) =>
-          import mgr.tables.TableImplicits._
-
-          /** Save results with some logging */
-          def saveWithLogs[R <: DQEntity : TypeTag](results: Seq[R], resultsType: String)
-                                                   (implicit ops: mgr.tables.DQTableOps[R]): Result[String] =
-            Try {
-              log.info(s"$stage Saving $resultsType results...")
-              mgr.saveResults(results)
-            }.toResult().tap(
-              r => log.info(s"$stage $r"),
-              _ => log.error(s"$stage Failed to write results (error messages are printed at the end of app execution).")
-            )
-
           log.info(s"$stage Saving results...")
-          if (!mgr.saveErrors) log.info(
-            s"$stage Metric errors will not be saved to storage database as per application configuration. " +
-              "Set parameter `saveErrorsToStorage` to `true` in order to save metric errors to storage database."
-          )
+
+          // storage calls it only when metric errors are going to be saved:
+          val encryptErrors = (errors: Seq[ResultMetricError]) => encryptMetricErrors(errors) match {
+            case Right(encrypted) => encrypted
+            case Left(errs) => throw new IllegalStateException(errs.mkString("\n"))
+          }
+
           // save all results and combine the write operation statuses:
-          Seq(
-            saveWithLogs(results.regularMetrics, "regular metrics"),
-            saveWithLogs(results.composedMetrics, "composed metrics"),
-            saveWithLogs(results.trendMetrics, "trend metrics"),
-            saveWithLogs(results.loadChecks, "load checks"),
-            saveWithLogs(results.checks, "checks"),
-            saveWithLogs(Seq(results.jobConfig), "job state"),
-            if (mgr.saveErrors)
-              encryptMetricErrors(results.metricErrors).flatMap(errs => saveWithLogs(errs, "metric errors"))
-            else liftToResult("Metric errors are not saved in storage")
-          ).reduce((r1, r2) => r1.combine(r2)((_, _) => "Success"))
+          mgr.save(results, encryptErrors).map { outcome =>
+            outcome.status.toResult().tap(
+              status => log.info(s"$stage $status"),
+              _ => log.error(
+                s"$stage Failed to write ${outcome.resultKind} results " +
+                  "(error messages are printed at the end of app execution)."
+              )
+            )
+          }.reduceOption((r1, r2) => r1.combine(r2)((_, _) => "Success"))
+            .getOrElse(liftToResult("Nothing to save"))
             .mapLeft(_.map(e => s"$stage $e")) // update error messages with running stage
         case None =>
           log.warn(s"$stage There is no connection to results storage: results will not be saved.")

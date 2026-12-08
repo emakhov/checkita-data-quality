@@ -18,14 +18,14 @@ import java.util.concurrent.Executors
 import scala.concurrent.duration.Duration
 import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutor, Future}
 import scala.reflect.runtime.universe._
-import scala.util.Try
+import scala.util.{Success, Try}
 
 object Managers {
   
   sealed abstract class DqStorageManager extends DqStorage {
     protected val ds: DqStorageConnection
     val tables: Tables
-    def saveErrors: Boolean = ds.config.saveErrorsToStorage
+    protected def saveErrors: Boolean = ds.config.saveErrorsToStorage
 
     /**
      * Gets boundaries of the history window defined by duration.
@@ -51,7 +51,36 @@ object Managers {
           values.sortBy(_.metricName).map(v => MetricValue(v.metricName, v.result, v.additionalResult))
         )}
 
-    def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String
+    /**
+     * Saves results of one type. Existing results with the same unique fields are replaced.
+     *
+     * @param results Sequence of results to save.
+     * @param ops     Implicit table extension methods used to find the table that matches the result type.
+     * @tparam R Type of results to save.
+     * @return Status message of the save.
+     */
+    protected def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String
+
+    def save(results: ResultSet,
+             prepareErrors: Seq[ResultMetricError] => Seq[ResultMetricError]): Seq[SaveOutcome] = {
+      import tables.TableImplicits._
+
+      Seq(
+        SaveOutcome("regular metrics", Try(saveResults(results.regularMetrics))),
+        SaveOutcome("composed metrics", Try(saveResults(results.composedMetrics))),
+        SaveOutcome("trend metrics", Try(saveResults(results.trendMetrics))),
+        SaveOutcome("load checks", Try(saveResults(results.loadChecks))),
+        SaveOutcome("checks", Try(saveResults(results.checks))),
+        SaveOutcome("job state", Try(saveResults(Seq(results.jobConfig)))),
+        SaveOutcome("metric errors",
+          if (saveErrors) Try(saveResults(prepareErrors(results.metricErrors)))
+          else Success(
+            "Metric errors are not saved to storage as per application configuration. " +
+              "Set parameter `saveErrorsToStorage` to `true` in order to save them."
+          )
+        )
+      )
+    }
 
     /**
      * Loads stored results of a metric that fall into history window.
@@ -231,8 +260,8 @@ object Managers {
      *       split into batches of `batchSize` and upsert operation
      *       is performed per each batch separately.
      */
-    def saveResults[R <: DQEntity : TypeTag](results: Seq[R])
-                                            (implicit ops: tables.DQTableOps[R]): String =
+    protected def saveResults[R <: DQEntity : TypeTag](results: Seq[R])
+                                                      (implicit ops: tables.DQTableOps[R]): String =
     if (results.isEmpty) "Nothing to save." else {
       val result = results.grouped(batchSize)
         .map(r => runUpsert[R](r, ops))
@@ -287,7 +316,7 @@ object Managers {
       (tableName, encoder, schema)
     }
     
-    def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String = {
+    protected def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String = {
       val (targetTable, _, schema) = getBasicVars[R](ops)
       if (results.isEmpty) "Nothing to save" else {
         val curJobId = results.head.jobId
@@ -342,7 +371,7 @@ object Managers {
       (resultsDir, tmpDir, encoder, schema)
     }
 
-    def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String = {
+    protected def saveResults[R <: DQEntity : TypeTag](results: Seq[R])(implicit ops: tables.DQTableOps[R]): String = {
       if (results.isEmpty) "Nothing to save" else {
         val (resultsDir, tmpDir, _, schema) = getBasicVars[R](ops)
 
