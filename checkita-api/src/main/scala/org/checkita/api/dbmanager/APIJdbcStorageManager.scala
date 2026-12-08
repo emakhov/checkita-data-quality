@@ -4,7 +4,7 @@ import io.circe.Json
 import io.circe.parser._
 import org.checkita.api.models.StorageModels._
 import org.checkita.dqf.storage.Connections.DqStorageJdbcConnection
-import org.checkita.dqf.storage.Managers.DqJdbcStorageManager
+import org.checkita.dqf.storage.Adapters.JdbcDqStorage
 import org.checkita.dqf.storage.Models._
 import org.checkita.dqf.utils.{EnrichedDT, Logging}
 
@@ -14,12 +14,12 @@ import scala.concurrent.Future
 import scala.reflect.runtime.universe.TypeTag
 
 /**
- * Enhanced version of DqJdbcStorageManger by providing series of methods
+ * Enhanced version of JdbcDqStorage by providing series of methods
  * to fetch various results from DQ Storage.
  * @param ds Instance of Jdbc connection to DQ Storage
  */
 class APIJdbcStorageManager(ds: DqStorageJdbcConnection) 
-  extends DqJdbcStorageManager(ds) 
+  extends JdbcDqStorage(ds) 
     with Logging
     with Serializable {
 

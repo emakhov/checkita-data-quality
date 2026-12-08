@@ -20,6 +20,7 @@ import org.checkita.dqf.core.metrics.rdd.regular.AlgebirdRDDMetrics._
 import org.checkita.dqf.core.metrics.rdd.regular.MultiColumnRDDMetrics._
 import org.checkita.dqf.core.metrics.rdd.regular.FileRDDMetrics._
 import org.checkita.dqf.core.metrics.trend.{ARIMAModel, DescriptiveStatisticModel, LinearRegressionModel, TrendMetricModel}
+import org.checkita.dqf.storage.HistoryWindow
 import org.checkita.dqf.utils.Common.{getFieldsMap, jsonFormats}
 
 
@@ -102,13 +103,18 @@ object Metrics {
    */
   sealed abstract class TrendMetricConfig extends MetricConfig with TrendMetric {
     val lookupMetric: ID
+    val rule: TrendCheckRule
     val windowSize: NonEmptyString
     val windowOffset: Option[NonEmptyString]
     val paramString: Option[String]
     
     override val lookupMetricId: String = lookupMetric.value
-    override val wSize: String = windowSize.value
-    override val wOffset: Option[String] = windowOffset.map(_.value)
+
+    /**
+     * History window of lookup metric results.
+     * Window settings are validated when job configuration is read.
+     */
+    override lazy val window: HistoryWindow = HistoryWindow(rule, windowSize.value, windowOffset.map(_.value))
   }
   
   /** Row count metric configuration

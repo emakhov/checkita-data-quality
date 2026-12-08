@@ -23,8 +23,7 @@ import org.checkita.dqf.readers.ConnectionReaders._
 import org.checkita.dqf.readers.SchemaReaders._
 import org.checkita.dqf.readers.SourceReaders._
 import org.checkita.dqf.readers.VirtualSourceReaders.VirtualSourceReaderOps
-import org.checkita.dqf.storage.Connections.DqStorageConnection
-import org.checkita.dqf.storage.Managers.DqStorageManager
+import org.checkita.dqf.storage.DqStorage
 import org.checkita.dqf.storage.Models.ResultSet
 import org.checkita.dqf.utils.Common.{getPrependVars, prepareConfig}
 import org.checkita.dqf.utils.Logging
@@ -187,35 +186,57 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
   }
   
   /**
-   * Stops this DQ context by stopping spark session if needed
+   * DQ Storage of this context: it is opened once and shared by all jobs that this context builds.
+   */
+  private var openedStorage: Option[DqStorage] = None
+
+  /**
+   * Stops this DQ context: closes DQ Storage (if it was opened) and stops spark session if needed.
    * @return Nothing
    */
-  def stop(): Result[Unit] = Try {
-    if (settings.isShared)
-      log.info("Application was run within shared spark context and, therefore, spark session was not terminated.")
-    else {
-      spark.stop()
-      log.info("Spark session was terminated.")
+  def stop(): Result[Unit] = {
+    val storageStop = synchronized {
+      Try {
+        openedStorage.foreach(_.close())
+        openedStorage = None
+      }.toResult(preMsg = "Unable to close Data Quality storage due to following error:")
     }
-  }.toResult(preMsg = "Unable to terminate spark session due to following error:")
+
+    val sparkStop = Try {
+      if (settings.isShared)
+        log.info("Application was run within shared spark context and, therefore, spark session was not terminated.")
+      else {
+        spark.stop()
+        log.info("Spark session was terminated.")
+      }
+    }.toResult(preMsg = "Unable to terminate spark session due to following error:")
+
+    storageStop.combine(sparkStop)((_, _) => ())
+  }
   
   /**
-   * Getting storage manager given the storage connection configuration.
-   * Storage is an important part of the Checkita Framework. 
+   * Gets DQ Storage of this context: opens it on the first call.
+   * Data Quality job requires DQ Storage in order to store results.
    * Apart from just storing results, it allows performing anomaly detection kind of checks
-   * (in Checkita we call them `trend` checks). If storage manager is not configured then
+   * (in Checkita we call them `trend` checks). If storage is not configured then
    * both trend checks and results saving are disabled.
-   * @note if storage connection configuration is provided than it is mandatory to have storage manager.
-   *       Therefore, when storage manager cannot be build out of provided connection configuration
-   *       we return Left with errors rather than just None.
-
-   * @return Either an option with DQ storage manager or a list of manager initialization errors.
+   * @note if storage connection configuration is provided than it is mandatory to connect to storage.
+   *       Therefore, when storage cannot be build out of provided connection configuration
+   *       we return Left with errors rather than a storage that does not keep results.
+   * @note Storage is closed when this context is stopped.
+   *
+   * @return Either DQ Storage or a list of storage initialization errors.
    */
-  private def getStorageManager: Result[Option[DqStorageManager]] = settings.storageConfig match {
-    case Some(config) => Try(DqStorageManager(DqStorageConnection(config))).toResult(
-      preMsg = "Unable to connect to Data Quality storage due to following error:"
-    ).map(Some(_))
-    case None => liftToResult(None)
+  private def getStorage: Result[DqStorage] = synchronized {
+    openedStorage match {
+      case Some(storage) => liftToResult(storage)
+      case None => Try(DqStorage(settings.storageConfig)).toResult(
+        preMsg = "Unable to connect to Data Quality storage due to following error:"
+      ).map { storage =>
+        openedStorage = Some(storage)
+        storage
+      }
+    }
   }
 
   /**
@@ -401,8 +422,8 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
     
     logJobBuildStart
     
-    getStorageManager.map(storageManager =>
-      DQBatchJob(jobConfig, sources, metrics, composedMetrics, trendMetrics, checks, loadChecks, targets, schemas, connections, storageManager)
+    getStorage.map(storage =>
+      DQBatchJob(jobConfig, sources, metrics, composedMetrics, trendMetrics, checks, loadChecks, targets, schemas, connections, storage)
     )
   }
 
@@ -447,8 +468,8 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
     logJobBuildStart
 
     sources.foldLeft(liftToResult(()))((r, src) => r.flatMap(_ => sourceChecker(src)))
-      .flatMap(_ => getStorageManager)
-      .map(storageManager =>
+      .flatMap(_ => getStorage)
+      .map(storage =>
         DQStreamJob(
           jobConfig,
           sources,
@@ -460,7 +481,7 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
           targets,
           Map.empty[String, SourceSchema], // as no need to run load checks then schemas are not needed as well
           connections,
-          storageManager
+          storage
       ))
   }
 
@@ -472,7 +493,7 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
    *       - all configured connections are established;
    *       - all schemas defined in job configuration are read;
    *       - all sources (both regular and virtual ones) defined in job configuration are read;
-   *       - storage manager is initialized (if configured).
+   *       - DQ Storage is opened (if configured).
    */
   def buildBatchJob(jobConfig: JobConfig): Result[DQBatchJob] = {
     implicit val jobId: String = jobConfig.jobId.value
@@ -493,8 +514,8 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
     val loadChecks: Seq[LoadCheckConfig] = jobConfig.loadChecks.toSeq.flatMap(_.getAllLoadChecks)
     val targets: Seq[TargetConfig] = jobConfig.targets.toSeq.flatMap(_.getAllTargets)
     
-    allSources.combineT3(connections, schemas, getStorageManager)(
-      (sources, conn, sch, manager) => DQBatchJob(
+    allSources.combineT3(connections, schemas, getStorage)(
+      (sources, conn, sch, storage) => DQBatchJob(
         jobConfig,
         sources.values.toSeq,
         regularMetrics,
@@ -505,7 +526,7 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
         targets,
         sch,
         conn,
-        manager
+        storage
       )
     ).mapLeft(_.distinct) // there is some error message duplication that needs to be eliminated.
   }
@@ -519,7 +540,7 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
    *       - all configured connections are established;
    *       - all schemas defined in job configuration are read;
    *       - all sources (both regular and virtual ones) defined in job configuration are read;
-   *       - storage manager is initialized (if configured).
+   *       - DQ Storage is opened (if configured).
    */
   def buildStreamJob(jobConfig: JobConfig): Result[DQStreamJob] = {
     implicit val jobId: String = jobConfig.jobId.value
@@ -564,8 +585,8 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
     val checks: Seq[CheckConfig] = jobConfig.checks.toSeq.flatMap(_.getAllChecks)
     val targets: Seq[TargetConfig] = jobConfig.targets.toSeq.flatMap(_.getAllTargets)
 
-    allSources.combineT4(connections, schemas, getStorageManager, bufferCheckpoint)(
-      (sources, conn, _, manager, buffer) => DQStreamJob(
+    allSources.combineT4(connections, schemas, getStorage, bufferCheckpoint)(
+      (sources, conn, _, storage, buffer) => DQStreamJob(
         jobConfig,
         sources.values.toSeq,
         regularMetrics,
@@ -576,7 +597,7 @@ class DQContext(settings: AppSettings, spark: SparkSession, fs: FileSystem) exte
         targets,
         Map.empty[String, SourceSchema], // as no need to run load checks then schemas are not needed as well
         conn,
-        manager,
+        storage,
         buffer
       )
     ).mapLeft(_.distinct) // there is some error message duplication that needs to be eliminated.

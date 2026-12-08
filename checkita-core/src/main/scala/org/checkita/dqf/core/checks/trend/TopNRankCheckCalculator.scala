@@ -1,15 +1,11 @@
 package org.checkita.dqf.core.checks.trend
 
-import org.apache.hadoop.fs.FileSystem
-import org.apache.spark.sql.SparkSession
-import org.checkita.dqf.appsettings.AppSettings
 import org.checkita.dqf.config.Enums.TrendCheckRule
 import org.checkita.dqf.core.CalculatorStatus
 import org.checkita.dqf.core.Results.{CheckCalculatorResult, MetricCalculatorResult, ResultType}
 import org.checkita.dqf.core.checks.{CheckCalculator, CheckName}
 import org.checkita.dqf.core.metrics.MetricName
-import org.checkita.dqf.storage.Managers.DqStorageManager
-import org.checkita.dqf.storage.Models.ResultMetricRegular
+import org.checkita.dqf.storage.{MetricHistory, MetricKind}
 
 import scala.util.Try
 
@@ -94,23 +90,15 @@ case class TopNRankCheckCalculator(checkId: String,
   /**
    * Runs the check for the given metric results.
    *
-   * @param jobId                Current Job ID
    * @param baseMetricResults    Sequence of base metric result for metric ID referenced by this check
    * @param compareMetricResults Sequence of compare metric result for compareMetric ID referenced by this check
-   * @param manager           Implicit storage manager used to load historical results
-   * @param settings             Implicit application settings 
-   * @param spark                Implicit spark session object
-   * @param fs                   Implicit hadoop filesystem object
+   * @param history           Implicit metric history of the current job
    * @note TopN metric yields multiple results
    * @return Check evaluation result with either Success or Failure status
    */
   protected def tryToRun(baseMetricResults: Seq[MetricCalculatorResult],
                          compareMetricResults: Option[Seq[MetricCalculatorResult]])
-                        (implicit jobId: String,
-                         manager: Option[DqStorageManager],
-                         settings: AppSettings,
-                         spark: SparkSession,
-                         fs: FileSystem): CheckCalculatorResult = {
+                        (implicit history: MetricHistory): CheckCalculatorResult = {
 
     require(
       baseMetricResults.nonEmpty && 
@@ -119,25 +107,16 @@ case class TopNRankCheckCalculator(checkId: String,
       s"Non empty sequence of TopN metric results is expected in ${checkName.entryName} check."
     )
     
-    require(manager.nonEmpty, 
-      "In order to perform TOP_N_RANK check it is required to have a valid connection to results storage."
-    )
-    
-    val mgr = manager.get
-    import mgr.tables.TableImplicits._
-
-    val baseMetricIds = baseMetricResults.map(r => r.metricId).distinct
+    val baseMetricId = baseMetricResults.head.metricId
 
     val baseResults = baseMetricResults.flatMap(r => r.additionalResult).toSet
     
-    // actual window size should be equal to targetNumber as we need to pull
-    // several records with TopN metric results
-    val historyResults = mgr.loadMetricResults[ResultMetricRegular](
-      jobId, baseMetricIds, rule, settings.referenceDateTime, targetNumber.toString, windowOffset
-    ).map(r => r.referenceDate -> r.additionalResult)
-      .groupBy(_._1) // grouping results by referenceDate
-      .map { case (k, v) => k -> v.flatMap(t => t._2) }.toSeq
-      .maxBy(t => t._1.getTime)._2.toSet // collect results for latest referenceDate
+    // previous TopN metric result is a single record that holds all top values.
+    // Only first targetNumber of them (in order of their metric names) are compared.
+    val historyResults = history.load(baseMetricId, MetricKind.Regular, window)
+      .headOption.toSeq
+      .flatMap(record => record.values.take(targetNumber))
+      .flatMap(value => value.additionalResult).toSet
     
     if (historyResults.isEmpty) throw new IllegalArgumentException(
       s"There ara no historical results found to perform ${checkName.entryName} check '$checkId'."

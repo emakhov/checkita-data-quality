@@ -1,12 +1,9 @@
 package org.checkita.dqf.core.checks
 
-import org.apache.hadoop.fs.FileSystem
-import org.apache.spark.sql.SparkSession
-import org.checkita.dqf.appsettings.AppSettings
 import org.checkita.dqf.core.CalculatorStatus
 import org.checkita.dqf.core.Results.{CheckCalculatorResult, MetricCalculatorResult, ResultType}
 import org.checkita.dqf.core.metrics.BasicMetricProcessor.MetricResults
-import org.checkita.dqf.storage.Managers.DqStorageManager
+import org.checkita.dqf.storage.MetricHistory
 
 import scala.util.{Failure, Success, Try}
 
@@ -75,23 +72,15 @@ abstract class CheckCalculator {
 
   /**
    * Runs the check for the given metric results.
-   * @param jobId Current Job ID
    * @param baseMetricResults Sequence of base metric result for metric ID referenced by this check
    * @param compareMetricResults Sequence of compare metric result for compareMetric ID referenced by this check
-   * @param manager Implicit storage manager used to load historical results
-   * @param settings Implicit application settings 
-   * @param spark Implicit spark session object
-   * @param fs Implicit hadoop filesystem object
+   * @param history Implicit metric history of the current job
    * @note TopN metric yields multiple results
    * @return Check evaluation result with either Success or Failure status
    */
   protected def tryToRun(baseMetricResults: Seq[MetricCalculatorResult],
                          compareMetricResults: Option[Seq[MetricCalculatorResult]])
-                        (implicit jobId: String,
-                         manager: Option[DqStorageManager],
-                         settings: AppSettings,
-                         spark: SparkSession,
-                         fs: FileSystem): CheckCalculatorResult
+                        (implicit history: MetricHistory): CheckCalculatorResult
 
   /**
    * Callback method that process possible runtime error that can be thrown during check evaluation.
@@ -118,20 +107,12 @@ abstract class CheckCalculator {
    *    check result with Error status and corresponding error message is returned.
    *  - Metric results are not found for metric ID defined in the check:
    *    check cannot be run at all and check result with Error status and corresponding message is returned.
-   * @param jobId Current Job ID
    * @param metricResults All computed metrics
-   * @param manager Implicit storage manager used to load historical results
-   * @param settings Implicit application settings 
-   * @param spark Implicit spark session object
-   * @param fs Implicit hadoop filesystem object
+   * @param history Implicit metric history of the current job
    * @return Check result
    */  
   def run(metricResults: MetricResults)
-         (implicit jobId: String,
-          manager: Option[DqStorageManager],
-          settings: AppSettings,
-          spark: SparkSession,
-          fs: FileSystem): CheckCalculatorResult = metricResults.get(baseMetric) match {
+         (implicit history: MetricHistory): CheckCalculatorResult = metricResults.get(baseMetric) match {
     case Some(baseMetricResults) if baseMetricResults.nonEmpty =>
       val compareMetricResults = compareMetric.flatMap(metricResults.get)
       Try(tryToRun(baseMetricResults, compareMetricResults)) match {

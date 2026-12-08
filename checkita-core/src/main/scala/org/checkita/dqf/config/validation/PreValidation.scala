@@ -9,9 +9,9 @@ import org.checkita.dqf.config.jobconf.MetricParams.LevenshteinDistanceParams
 import org.checkita.dqf.config.jobconf.Sources._
 import org.checkita.dqf.config.Parsers.ExpressionParsingOps
 import org.checkita.dqf.config.jobconf.Schemas.RegistrySchemaConfig
+import org.checkita.dqf.storage.HistoryWindow
 
 import javax.validation.ValidationException
-import scala.concurrent.duration.Duration
 import scala.util.{Failure, Success, Try}
 
 // required import
@@ -434,20 +434,8 @@ object PreValidation {
    * @param t Parsed average bound check configuration
    * @return Boolean validation result
    */
-  private def trendCheckWindowValidation(t: TrendCheckConfig with AverageBoundCheckConfig): Boolean = {
-    val windowSize = t.windowSize.value
-    if (t.rule == TrendCheckRule.Record) {
-      val windowOffset = t.windowOffset.map(_.value).getOrElse("0")
-      Seq(windowSize, windowOffset).forall { w =>
-        Try(w.toInt).map(i => assert(i >= 0)).isSuccess
-      }
-    } else {
-      val windowOffset = t.windowOffset.map(_.value).getOrElse("0s")
-      Seq(windowSize, windowOffset).forall { w =>
-        Try(Duration(w)).map(d => assert(d >= Duration("0s"))).isSuccess
-      }
-    }
-  }
+  private def trendCheckWindowValidation(t: TrendCheckConfig with AverageBoundCheckConfig): Boolean =
+    HistoryWindow.parse(t.rule, t.windowSize.value, t.windowOffset.map(_.value)).isRight
 
   /**
    * Generates error message when average bound check windowSize and windowOffset validation fails.

@@ -16,7 +16,7 @@ import org.checkita.dqf.core.metrics.df.DFMetricProcessor.{processRegularMetrics
 import org.checkita.dqf.core.metrics.BasicMetricProcessor.MetricResults
 import org.checkita.dqf.core.metrics.RegularMetric
 import org.checkita.dqf.readers.SchemaReaders.SourceSchema
-import org.checkita.dqf.storage.Managers.DqStorageManager
+import org.checkita.dqf.storage.{DqStorage, NoDqStorage}
 import org.checkita.dqf.storage.Models.ResultSet
 import org.checkita.dqf.utils.ResultUtils._
 
@@ -35,7 +35,7 @@ import scala.language.higherKinds
  * @param targets         Sequence of targets to send
  * @param schemas         Map of user-defined schemas (used for load checks evaluation)
  * @param connections     Map of connections to external systems (used to send targets)
- * @param storageManager  Data Quality Storage manager (used to save results)
+ * @param storage         Data Quality Storage (used to save results and to load metric history)
  * @param jobId           Implicit job ID
  * @param settings        Implicit application settings object
  * @param spark           Implicit spark session object
@@ -51,7 +51,7 @@ final case class DQBatchJob(jobConfig: JobConfig,
                             targets: Seq[TargetConfig] = Seq.empty,
                             schemas: Map[String, SourceSchema] = Map.empty,
                             connections: Map[String, DQConnection] = Map.empty,
-                            storageManager: Option[DqStorageManager] = None
+                            storage: DqStorage = NoDqStorage
                            )(implicit val jobId: String,
                              val settings: AppSettings,
                              val spark: SparkSession,

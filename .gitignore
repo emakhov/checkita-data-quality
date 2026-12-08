@@ -90,6 +90,10 @@ $RECYCLE.BIN/
 .Trash-*
 .nfs*
 
+# embedded Hive metastore and warehouse created by integration tests
+metastore_db/
+spark-warehouse/
+
 # user-specific data
 .jvmopts
 .sbtopts
