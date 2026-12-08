@@ -15,7 +15,7 @@ import org.checkita.dqf.core.Source
 import org.checkita.dqf.core.metrics.rdd.RDDMetricStreamProcessor.processRegularMetrics
 import org.checkita.dqf.core.streaming.ProcessorBuffer
 import org.checkita.dqf.readers.SchemaReaders.SourceSchema
-import org.checkita.dqf.storage.Managers.DqStorageManager
+import org.checkita.dqf.storage.{DqStorage, NoDqStorage}
 import org.checkita.dqf.utils.Logging
 import org.checkita.dqf.utils.ResultUtils._
 
@@ -35,7 +35,7 @@ import scala.util.Try
  * @param targets          Sequence of targets to send
  * @param schemas          Map of user-defined schemas (used for load checks evaluation)
  * @param connections      Map of connections to external systems (used to send targets)
- * @param storageManager   Data Quality Storage manager (used to save results)
+ * @param storage          Data Quality Storage (used to save results and to load metric history)
  * @param bufferCheckpoint Buffer state from last checkpoint for this job. 
  * @param jobId            Implicit job ID
  * @param settings         Implicit application settings object
@@ -52,7 +52,7 @@ final case class DQStreamJob(jobConfig: JobConfig,
                              targets: Seq[TargetConfig] = Seq.empty,
                              schemas: Map[String, SourceSchema] = Map.empty,
                              connections: Map[String, DQConnection] = Map.empty,
-                             storageManager: Option[DqStorageManager] = None,
+                             storage: DqStorage = NoDqStorage,
                              bufferCheckpoint: Option[ProcessorBuffer] = None
                             )(implicit jobId: String,
                               settings: AppSettings,
@@ -110,7 +110,7 @@ final case class DQStreamJob(jobConfig: JobConfig,
       targets,
       Map.empty[String, SourceSchema], // as no need to run load checks then schemas are not needed as well
       connections,
-      storageManager
+      storage
     )
 
     logPreMsg()

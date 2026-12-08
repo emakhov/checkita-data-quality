@@ -59,6 +59,12 @@ class InMemoryDqStorage(saveErrors: Boolean = false) extends DqStorage {
     )
   )
 
+  /** There is nothing to migrate in memory. */
+  def migrate(): String = "Success"
+
+  /** Results are kept after storage is closed in order tests could inspect them. */
+  def close(): Unit = ()
+
   def history(jobId: String, referenceDate: EnrichedDT): MetricHistory = new MetricHistory {
     def load(metricId: String, kind: MetricKind, window: HistoryWindow): Seq[MetricRecord] = {
       val records = results.toSeq

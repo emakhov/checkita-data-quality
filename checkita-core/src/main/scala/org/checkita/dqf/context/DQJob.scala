@@ -16,9 +16,7 @@ import org.checkita.dqf.core.metrics.BasicMetricProcessor.{MetricResults, proces
 import org.checkita.dqf.core.metrics.trend.TrendMetricCalculator
 import org.checkita.dqf.core.{CalculatorStatus, Source}
 import org.checkita.dqf.readers.SchemaReaders.SourceSchema
-import org.checkita.dqf.storage.Connections.DqStorageJdbcConnection
-import org.checkita.dqf.storage.Managers.DqStorageManager
-import org.checkita.dqf.storage.{MetricHistory, MigrationRunner}
+import org.checkita.dqf.storage.{DqStorage, MetricHistory}
 import org.checkita.dqf.storage.Models._
 import org.checkita.dqf.targets.TargetProcessors._
 import org.checkita.dqf.utils.Logging
@@ -43,7 +41,7 @@ trait DQJob extends Logging {
   val targets: Seq[TargetConfig]
   val schemas: Map[String, SourceSchema]
   val connections: Map[String, DQConnection]
-  val storageManager: Option[DqStorageManager]
+  val storage: DqStorage
 
   protected val loadChecksBySources: Map[String, Seq[LoadCheckConfig]] = loadChecks.groupBy(_.source.value)
   protected val metricsMap: Map[String, RegularMetricConfig] = metrics.map(m => m.id.value -> m).toMap
@@ -60,9 +58,8 @@ trait DQJob extends Logging {
    * @param settings Implicit application settings object
    * @return Metric history. Nothing can be loaded from it when job runs without DQ Storage.
    */
-  protected def metricHistory(implicit settings: AppSettings): MetricHistory = storageManager
-    .map(_.history(jobId, settings.referenceDateTime))
-    .getOrElse(MetricHistory.unavailable)
+  protected def metricHistory(implicit settings: AppSettings): MetricHistory =
+    storage.history(jobId, settings.referenceDateTime)
 
   protected val metricStage: String = RunStage.MetricCalculation.entryName
   protected val loadCheckStage: String = RunStage.PerformLoadChecks.entryName
@@ -85,37 +82,26 @@ trait DQJob extends Logging {
   }
 
   /**
-   * Runs database migration provided with storage manager.
+   * Runs migration of DQ Storage.
    *
    * @param stage Stage indication used for logging.
    * @param settings Implicit application settings object
    * @return Nothing in case of successful migration or a list of migration errors.
    */
   protected def runStorageMigration(stage: String)
-                                   (implicit settings: AppSettings): Result[String] = storageManager match {
-    case Some(mgr) =>
-      if (settings.doMigration) {
-        log.info(s"$stage Running storage database migration...")
-        Try {
-          mgr.getConnection match {
-            case jdbcConn: DqStorageJdbcConnection =>
-              val runner = new MigrationRunner(jdbcConn)
-              runner.run()
-            case other => throw new UnsupportedOperationException(
-              "Storage database migration can only be performed for supported relational database via JDBC connection. " +
-                s"But current storage configuration has ${other.getClass.getSimpleName} type of connection."
-            )
-          }
-          "Success"
-        }.toResult(preMsg = "Unable to perform Data Quality storage database migration due to following error:").tap(
+                                   (implicit settings: AppSettings): Result[String] =
+    if (!storage.keepsResults) {
+      log.warn(s"$storageStage There is no connection to results storage: results will not be saved.")
+      liftToResult(storage.migrate())
+    } else if (settings.doMigration) {
+      log.info(s"$stage Running storage database migration...")
+      Try(storage.migrate())
+        .toResult(preMsg = "Unable to perform Data Quality storage database migration due to following error:")
+        .tap(
           _ => log.info(s"$stage Migration successful."),
           _ => log.error(s"$stage Migration failed (error messages are printed at the end of app execution).")
         ).mapLeft(_.map(e => s"$stage $e"))
-      } else liftToResult("No migration is required")
-    case None =>
-      log.warn(s"$storageStage There is no connection to results storage: results will not be saved.")
-      liftToResult("No migration was run since there is no connection to results storage.")
-  }
+    } else liftToResult("No migration is required")
 
   /**
    * Logs metric calculation results.
@@ -212,8 +198,8 @@ trait DQJob extends Logging {
    * @return Either a map of trend metric results or a list of calculation errors.
    */
   protected def calculateTrendMetrics(stage: String)
-                                     (implicit settings: AppSettings): Result[MetricResults] = storageManager match {
-    case Some(_) =>
+                                     (implicit settings: AppSettings): Result[MetricResults] =
+    if (storage.keepsResults) {
       if (trendMetrics.nonEmpty) {
         log.info(s"$stage Calculating trend metrics...")
         implicit val history: MetricHistory = metricHistory
@@ -230,10 +216,10 @@ trait DQJob extends Logging {
         log.info(s"$stage No trend metrics are defined.")
         liftToResult(Map.empty)
       }
-    case None =>
+    } else {
       log.warn(s"$stage There is no connection to results storage: calculation of all trend metrics will be skipped.")
       liftToResult(Map.empty)
-  }
+    }
     
 
   /**
@@ -286,15 +272,15 @@ trait DQJob extends Logging {
       if (checks.nonEmpty) {
         log.info(s"$stage Processing checks...")
 
-        val filterOutTrendChecks = (allChecks: Seq[CheckConfig]) => storageManager match {
-          case Some(_) => allChecks
-          case None =>
+        val filterOutTrendChecks = (allChecks: Seq[CheckConfig]) =>
+          if (storage.keepsResults) allChecks
+          else {
             log.warn(s"$stage There is no connection to results storage: calculation of all trend checks will be skipped.")
             allChecks.filter(c => c.isInstanceOf[TrendCheckConfig]).foreach(c =>
               log.warn(s"$stage Skipping calculation of trend check '${c.id.value}'.")
             )
             allChecks.filterNot(c => c.isInstanceOf[TrendCheckConfig])
-        }
+          }
 
         val filterOutMissingMetricRefs = (allChecks: Seq[CheckConfig]) =>
           if (settings.streamConfig.allowEmptyWindows) allChecks.filter{ chk =>
@@ -517,31 +503,30 @@ trait DQJob extends Logging {
   protected def saveResults(stage: String, resultSet: Result[ResultSet])
                            (implicit settings: AppSettings): Result[String] =
     resultSet.flatMap { results =>
-      storageManager match {
-        case Some(mgr) =>
-          log.info(s"$stage Saving results...")
+      if (storage.keepsResults) {
+        log.info(s"$stage Saving results...")
 
-          // storage calls it only when metric errors are going to be saved:
-          val encryptErrors = (errors: Seq[ResultMetricError]) => encryptMetricErrors(errors) match {
-            case Right(encrypted) => encrypted
-            case Left(errs) => throw new IllegalStateException(errs.mkString("\n"))
-          }
+        // storage calls it only when metric errors are going to be saved:
+        val encryptErrors = (errors: Seq[ResultMetricError]) => encryptMetricErrors(errors) match {
+          case Right(encrypted) => encrypted
+          case Left(errs) => throw new IllegalStateException(errs.mkString("\n"))
+        }
 
-          // save all results and combine the write operation statuses:
-          mgr.save(results, encryptErrors).map { outcome =>
-            outcome.status.toResult().tap(
-              status => log.info(s"$stage $status"),
-              _ => log.error(
-                s"$stage Failed to write ${outcome.resultKind} results " +
-                  "(error messages are printed at the end of app execution)."
-              )
+        // save all results and combine the write operation statuses:
+        storage.save(results, encryptErrors).map { outcome =>
+          outcome.status.toResult().tap(
+            status => log.info(s"$stage $status"),
+            _ => log.error(
+              s"$stage Failed to write ${outcome.resultKind} results " +
+                "(error messages are printed at the end of app execution)."
             )
-          }.reduceOption((r1, r2) => r1.combine(r2)((_, _) => "Success"))
-            .getOrElse(liftToResult("Nothing to save"))
-            .mapLeft(_.map(e => s"$stage $e")) // update error messages with running stage
-        case None =>
-          log.warn(s"$stage There is no connection to results storage: results will not be saved.")
-          liftToResult("Nothing to save")
+          )
+        }.reduceOption((r1, r2) => r1.combine(r2)((_, _) => "Success"))
+          .getOrElse(liftToResult("Nothing to save"))
+          .mapLeft(_.map(e => s"$stage $e")) // update error messages with running stage
+      } else {
+        log.warn(s"$stage There is no connection to results storage: results will not be saved.")
+        liftToResult("Nothing to save")
       }
     }
 

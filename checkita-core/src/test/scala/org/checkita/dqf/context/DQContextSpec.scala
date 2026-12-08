@@ -1,5 +1,6 @@
 package org.checkita.dqf.context
 
+import com.zaxxer.hikari.HikariDataSource
 import eu.timepit.refined.api.Refined
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.functions.expr
@@ -10,8 +11,10 @@ import org.scalatest.wordspec.AnyWordSpec
 import org.checkita.dqf.Common._
 import org.checkita.dqf.config.Enums.SparkJoinType
 import org.checkita.dqf.config.RefinedTypes.ID
+import org.checkita.dqf.config.jobconf.JobConfig
 import org.checkita.dqf.config.jobconf.Sources._
 import org.checkita.dqf.core.Source
+import org.checkita.dqf.storage.Adapters.JdbcDqStorage
 import org.checkita.dqf.utils.ResultUtils.{Result, liftToResult}
 
 import scala.annotation.tailrec
@@ -29,6 +32,25 @@ class DQContextSpec extends AnyWordSpec with Matchers with PrivateMethodTester {
     ))
   )
   "DQContext" must {
+    "use one DQ Storage for all jobs it builds and close it when stopped" in {
+      // context is run within shared spark context in order to keep spark session of the tests alive after stop:
+      val sharedContext = new DQContext(settings.copy(isShared = true), spark, fs)
+
+      val storages = Seq("job_one", "job_two").map { id =>
+        val jobConfig = JobConfig(ID(id), None, None, Seq.empty, None, None, Seq.empty, Seq.empty, None, None, None, None)
+        sharedContext.buildBatchJob(jobConfig, id, Seq(Source("emptyDF", emptyDF))).map(_.storage)
+      }.collect { case Right(storage: JdbcDqStorage) => storage }
+
+      storages.size shouldEqual 2
+      storages.head should be theSameInstanceAs storages.last
+
+      val connectionPool = storages.head.ds.getDataSource.asInstanceOf[HikariDataSource]
+      connectionPool.isClosed shouldEqual false
+
+      sharedContext.stop() shouldEqual Right(())
+      connectionPool.isClosed shouldEqual true
+    }
+
     "correctly read sequence of virtual sources" in {
       val vsReader = PrivateMethod[Result[Map[String, Source]]](Symbol("readVirtualSources"))
       val nextVsGetter = PrivateMethod[(VirtualSourceConfig, Seq[VirtualSourceConfig])](Symbol("getNextVS"))

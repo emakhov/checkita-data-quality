@@ -11,7 +11,8 @@ addCommandAlias("integrationTest",
   "; checkita-core / testOnly" +
     " org.checkita.dqf.connections.jdbc.GenericJdbcOpenSearchSpec" +
     " org.checkita.dqf.connections.jdbc.GenericJdbcE2ESpec" +
-    " org.checkita.dqf.connections.iceberg.IcebergRestCatalogSpec"
+    " org.checkita.dqf.connections.iceberg.IcebergRestCatalogSpec" +
+    " org.checkita.dqf.storage.HiveDqStorageSpec"
 )
 
 lazy val `checkita-data-quality` = (project in file("."))

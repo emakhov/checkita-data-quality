@@ -20,9 +20,12 @@ import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutor, Futu
 import scala.reflect.runtime.universe._
 import scala.util.{Success, Try}
 
-object Managers {
+/**
+ * DQ Storage adapters that keep results in tables: either in a database or in files.
+ */
+object Adapters {
   
-  sealed abstract class DqStorageManager extends DqStorage {
+  sealed abstract class DqStorageAdapter extends DqStorage {
     protected val ds: DqStorageConnection
     val tables: Tables
     protected def saveErrors: Boolean = ds.config.saveErrorsToStorage
@@ -111,20 +114,15 @@ object Managers {
       }
     }
 
-    def getConnection: DqStorageConnection
-    def close(): Unit
+    /**
+     * Storage migration is supported only by adapters that keep results in a relational database.
+     */
+    def migrate(): String = throw new UnsupportedOperationException(
+      "Storage database migration can only be performed for supported relational database via JDBC connection. " +
+        s"But current storage configuration has ${ds.getClass.getSimpleName} type of connection."
+    )
   }
-  object DqStorageManager {
-    def apply(ds: DqStorageConnection)(implicit spark: SparkSession,
-                                       fs: FileSystem): DqStorageManager = ds match {
-      case fileConnection: DqStorageFileConnection => new DqFileStorageManager(fileConnection, spark, fs)
-      case hiveConnection: DqStorageHiveConnection => new DqHiveStorageManager(hiveConnection, spark)
-      case jdbcConnection: DqStorageJdbcConnection => new DqJdbcStorageManager(jdbcConnection)
-    }
-  }
-  
-  
-  sealed trait SparkBasedManager { this: DqStorageManager =>
+  sealed trait SparkBasedStorage { this: DqStorageAdapter =>
     protected def getEncoder[R <: Product : TypeTag]: Encoder[R] = Encoders.product[R]
     protected def getSchema(e: Encoder[_]): StructType = StructType(
       e.schema.map(c => StructField(camelToSnakeCase(c.name), c.dataType, c.nullable))
@@ -187,7 +185,7 @@ object Managers {
     }
   }
   
-  trait SlickProfile { this: DqStorageManager =>
+  trait SlickProfile { this: DqStorageAdapter =>
     val dbType: DQStorageType
     
     protected lazy val profile: JdbcProfile = dbType match {
@@ -201,7 +199,7 @@ object Managers {
     }
   }
   
-  class DqJdbcStorageManager(val ds: DqStorageJdbcConnection) extends DqStorageManager with SlickProfile {
+  class JdbcDqStorage(val ds: DqStorageJdbcConnection) extends DqStorageAdapter with SlickProfile {
 
     val batchSize: Int = 100
     val dbType: DQStorageType = ds.getType
@@ -298,12 +296,16 @@ object Managers {
       Await.result(results, Duration.Inf)
     }
     
+    override def migrate(): String = {
+      new MigrationRunner(ds).run()
+      "Success"
+    }
+
     def close(): Unit = db.close()
-    def getConnection: DqStorageConnection = ds
   }
   
-  class DqHiveStorageManager(val ds: DqStorageHiveConnection,
-                             spark: SparkSession) extends DqStorageManager with SlickProfile with SparkBasedManager {
+  class HiveDqStorage(val ds: DqStorageHiveConnection,
+                      spark: SparkSession) extends DqStorageAdapter with SlickProfile with SparkBasedStorage {
 
     private val hiveSchema = ds.getSchema
     val dbType: DQStorageType = ds.getType
@@ -350,12 +352,11 @@ object Managers {
     }
     
     def close(): Unit = ()
-    def getConnection: DqStorageConnection = ds
   }
 
-  class DqFileStorageManager(val ds: DqStorageFileConnection,
-                             spark: SparkSession,
-                             fs: FileSystem) extends DqStorageManager with SlickProfile with SparkBasedManager {
+  class FileDqStorage(val ds: DqStorageFileConnection,
+                      spark: SparkSession,
+                      fs: FileSystem) extends DqStorageAdapter with SlickProfile with SparkBasedStorage {
 
     private val storagePath = ds.getPath
     val dbType: DQStorageType = ds.getType
@@ -405,7 +406,6 @@ object Managers {
       val tmpDir = new Path(s"$storagePath/.tmp")
       if (fs.exists(tmpDir)) fs.delete(tmpDir, true)
     }
-    def getConnection: DqStorageConnection = ds
   }
   
 }

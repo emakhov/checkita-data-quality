@@ -22,6 +22,9 @@ trait DqStorageContract extends AnyWordSpec with Matchers {
   /** Whether storage is able to keep NaN metric results. */
   protected def keepsNaN: Boolean = true
 
+  /** Whether storage supports migrations. */
+  protected def supportsMigration: Boolean = true
+
   /**
    * Runs test against fresh storage that holds no results.
    *
@@ -86,6 +89,22 @@ trait DqStorageContract extends AnyWordSpec with Matchers {
   private def history(storage: DqStorage): MetricHistory = storage.history(jobId, referenceDate)
 
   storageName must {
+
+    "keep results" in withStorage() { storage =>
+      storage.keepsResults shouldEqual true
+    }
+
+    if (supportsMigration) {
+      "migrate as many times as it is asked to and keep saved results" in withResults(rowCounts) { storage =>
+        storage.migrate()
+        storage.migrate()
+        history(storage).load("row_count", MetricKind.Regular, LastRecords(1)) shouldEqual Seq(record(1, 101))
+      }
+    } else {
+      "refuse to migrate" in withStorage() { storage =>
+        an[UnsupportedOperationException] should be thrownBy storage.migrate()
+      }
+    }
 
     "save result set and report an outcome for each kind of results" in withStorage() { storage =>
       val outcomes = storage.save(resultSet(rowCounts, Seq(composed("ratio", 1, 0.5))))
@@ -221,12 +240,10 @@ trait DqStorageContract extends AnyWordSpec with Matchers {
       history(storage).load("ratio", MetricKind.Regular, LastRecords(5)) shouldEqual Seq.empty
     }
 
-    "keep NaN results in metric history and count them as records" in {
-      assume(keepsNaN, s"$storageName is not able to keep NaN results.")
-
-      val results = Seq(regular("avg", 1, 1.0), regular("avg", 2, Double.NaN), regular("avg", 3, 3.0))
-
-      withResults(results) { storage =>
+    if (keepsNaN) {
+      "keep NaN results in metric history and count them as records" in withResults(
+        Seq(regular("avg", 1, 1.0), regular("avg", 2, Double.NaN), regular("avg", 3, 3.0))
+      ) { storage =>
         val records = history(storage).load("avg", MetricKind.Regular, LastRecords(2))
         records.map(_.referenceDate) shouldEqual Seq(daysBack(1), daysBack(2))
         records.last.values.head.result.isNaN shouldEqual true
